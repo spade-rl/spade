@@ -128,12 +128,6 @@ envsubst < "${PROJECT_ROOT}/eval_configs/eval_aime_avg32.yaml" > "${EVAL_CONFIG_
 GEM_EVAL_CONFIG_FILE="${OUTPUT_DIR}/gem_eval_bfcl_only.yaml"
 sed "s|/workspace/spade-workspace|${WORKSPACE_DIR}|g" \
    "${PROJECT_ROOT}/eval_configs/gem_eval_bfcl_only.yaml" > "${GEM_EVAL_CONFIG_FILE}"
-for bfcl_dir in "${WORKSPACE_DIR}/bfcl/data" "${WORKSPACE_DIR}/bfcl/data_v3"; do
-   if [[ ! -d "${bfcl_dir}" ]]; then
-      echo "ERROR: BFCL data directory missing: ${bfcl_dir}." >&2
-      exit 1
-   fi
-done
 
 CKPT_ARGS=(
    --hf-checkpoint "${MODEL_ROOT}/${MODEL_NAME}"

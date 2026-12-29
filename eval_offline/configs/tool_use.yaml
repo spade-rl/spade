@@ -1,10 +1,11 @@
 suites:
   bfcl_full:
-    # BFCL model handle for the 4B checkpoints. 8B / 30B runs MUST override it
-    # with the BFCL_MODEL_HANDLE environment variable (it takes precedence over
-    # this value), otherwise their results are generated and labelled as 4B.
-    model_handle: "Qwen/Qwen3-4B-Instruct-2507-FC"
+    # auto selects the BFCL handler for Qwen3 4B, 8B, or 30B from the
+    # checkpoint config or served model name. If the size is unclear,
+    # set BFCL_MODEL_HANDLE to override this setting.
+    model_handle: auto
     categories: [non_live, live, multi_turn]
+    num_runs: 4
     num_threads: 16
     temperature: 0.0
 
