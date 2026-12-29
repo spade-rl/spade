@@ -1,10 +1,7 @@
 """GEM + tau2 + BFCL evaluation rollout for Slime backend.
 
 Called during evaluation rollouts when GEM, tau2, and/or BFCL eval is configured.
-Creates a SlimeModelAdapter (for GEM/BFCL), runs GemEvaluator, then runs
-Tau2Evaluator against the slime router + OpenRouter, then runs BfclEvaluator
-for function-calling accuracy, and returns merged metrics in Slime's
-RolloutFnEvalOutput format.
+BFCL uses the same official CLI runner as offline evaluation.
 
 Also runs Slime's built-in eval if eval datasets are configured.
 
@@ -13,12 +10,11 @@ All sections are optional (per-section opt-in via the YAML file passed to
 """
 
 import asyncio
-import json
 import logging
 import os
 from argparse import Namespace
 from pathlib import Path
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict
 
 from slime.rollout.base_types import RolloutFnEvalOutput
 
@@ -26,7 +22,7 @@ from spade.core.eval.gem_evaluator import GemEvaluator, GemEvalResult
 from spade.core.eval.gem_tasks import load_gem_eval_config
 from spade.core.eval.tau2_evaluator import Tau2Evaluator, Tau2EvalResult
 from spade.core.eval.tau2_tasks import load_tau2_eval_config
-from spade.core.eval.bfcl_evaluator import BfclEvaluator, BfclEvalResult, load_bfcl_eval_config
+from spade.core.eval.bfcl_evaluator import load_bfcl_eval_config
 from spade.slime.model_adapter import create_slime_model_adapter
 
 logger = logging.getLogger(__name__)
@@ -132,41 +128,9 @@ def _run_tau2_branch(
     return result.to_metrics_dict()
 
 
-def _resolve_model_context_length(args: Namespace) -> Optional[int]:
-    """Return the model's hard context window (max_position_embeddings).
-
-    Read straight from the HF checkpoint's config.json so it's exact per model
-    (Qwen3-8B → 40960, Qwen3-30B-A3B-2507 → 262144). The BFCL evaluator uses
-    this to MEASURE (not mutate) prompt length and skip generations that would
-    overflow the window — a doomed over-window request trips SGLang's circuit
-    breaker and takes the colocated training run down with it. Returns None if
-    the config can't be read, which disables the guard (current behavior).
-    """
-    config_path = Path(args.hf_checkpoint) / "config.json"
-    try:
-        with open(config_path) as f:
-            config = json.load(f)
-    except (OSError, ValueError) as e:
-        logger.warning(
-            f"[BFCL] Could not read {config_path} for context-length guard ({e}); "
-            f"the over-window skip guard is disabled for this run."
-        )
-        return None
-    # Some configs nest it under text_config (multimodal); check both.
-    max_pos = config.get("max_position_embeddings")
-    if max_pos is None:
-        max_pos = config.get("text_config", {}).get("max_position_embeddings")
-    if isinstance(max_pos, int) and max_pos > 0:
-        return max_pos
-    logger.warning(
-        f"[BFCL] No usable max_position_embeddings in {config_path}; "
-        f"over-window skip guard disabled."
-    )
-    return None
-
-
 def _run_bfcl_branch(
     args: Namespace,
+    rollout_id: int,
 ) -> Dict[str, float]:
     """Run the BFCL evaluation branch. Returns metrics dict (empty on skip)."""
     if not args.spade_gem_eval_config:
@@ -177,52 +141,21 @@ def _run_bfcl_branch(
         logger.info("[BFCL] No bfcl_eval section in config, skipping")
         return {}
 
-    dataset_dir = bfcl_config.get("dataset_dir", "")
-    if not dataset_dir or not Path(dataset_dir).exists():
-        logger.warning(f"[BFCL] dataset_dir not found: {dataset_dir}")
-        return {}
+    from eval_offline.suites.bfcl_full import MULTI_TURN_SPLITS, run_bfcl
 
     try:
-        model_adapter = create_slime_model_adapter(args)
-        # BFCL comparability requires the official prompt without a custom system message.
-        evaluator = BfclEvaluator(
-            model=model_adapter,
-            max_concurrent=bfcl_config.get("max_concurrent", 64),
-            # Defaults match the official Qwen3 BFCL sampling configuration.
-            temperature=bfcl_config.get("temperature", 0.001),
-            max_tokens=bfcl_config.get("max_tokens", 2048),
-            system_prompt=None,
-            # Skip over-window prompts using the YAML override or model config.
-            max_context_length=(
-                bfcl_config.get("max_context_length")
-                or _resolve_model_context_length(args)
-            ),
+        scores = run_bfcl(
+            _resolve_slime_router_url(args), args.hf_checkpoint, bfcl_config,
+            Path(args.save or ".") / "bfcl_eval" / f"rollout-{rollout_id}",
         )
-        categories = bfcl_config.get("categories")
-
-        result: BfclEvalResult = asyncio.run(
-            evaluator.evaluate_all(dataset_dir=dataset_dir, categories=categories)
-        )
-        metrics = result.to_metrics_dict()
-
-        # Log optional BFCL versions under separate metric prefixes.
-        for extra in bfcl_config.get("additional_versions", []) or []:
-            ver = extra.get("version")
-            ver_dir = extra.get("dataset_dir", "")
-            if not ver or not ver_dir or not Path(ver_dir).exists():
-                logger.warning(
-                    "[BFCL] additional_versions entry skipped (version=%s dir=%s)",
-                    ver, ver_dir,
-                )
-                continue
-            logger.info("[BFCL] Running additional version=%s from %s", ver, ver_dir)
-            ver_result: BfclEvalResult = asyncio.run(
-                evaluator.evaluate_all(
-                    dataset_dir=ver_dir, categories=categories, version=ver,
-                )
-            )
-            metrics.update(ver_result.to_metrics_dict(version_tag=ver))
-
+        metrics = {
+            f"gem_eval/bfcl_{group}_acc": scores[f"bfcl_{group}_acc"]
+            for group in bfcl_config["categories"]
+        }
+        if "multi_turn" in bfcl_config["categories"]:
+            for split in MULTI_TURN_SPLITS:
+                key = f"bfcl_multi_turn_{split}"
+                metrics[f"gem_eval/{key}/accuracy"] = scores[f"{key}_acc"]
         return metrics
     except Exception as exc:
         logger.exception("[BFCL] BFCL eval branch crashed: %s", exc)
@@ -273,7 +206,7 @@ def spade_gem_eval_rollout(
     """
     metrics: Dict[str, float] = {}
 
-    bfcl_metrics = _run_bfcl_branch(args)
+    bfcl_metrics = _run_bfcl_branch(args, rollout_id)
     metrics.update(bfcl_metrics)
 
     gem_metrics = _run_gem_branch(args)

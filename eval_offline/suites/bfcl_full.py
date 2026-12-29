@@ -1,56 +1,46 @@
-"""Full BFCL v4 eval suite — drives bfcl_eval's NATIVE generation + scoring
-against our already-running SGLang, so we get the categories the single-turn
-``bfcl`` suite can't: multi-turn + agentic (web_search).
-
-Why this exists (vs ``bfcl.py``):
-    ``bfcl.py`` does CUSTOM single-turn generation (one chat call with tools).
-    Multi-turn + agentic categories need BFCL's own stateful interaction harness
-    (``execute_multi_turn_func_call``, the web_search tool, etc.). Rather than
-    reimplement those, we run the official ``bfcl generate`` / ``bfcl evaluate``
-    CLI, pointing BFCL's OpenAI-compatible handler (qwen3-4b-FC -> QwenAPIHandler
-    -> OpenAICompletionsHandler, which honours OPENAI_BASE_URL) at our SGLang.
-
-Prereqs handled by the wrapper/sbatch:
-    - SGLang served under the name BFCL sends (qwen3-4b-FC -> model="qwen3-4b"):
-      set SGLANG_SERVED_MODEL_NAME=qwen3-4b (server.py passes --served-model-name).
-    - SERPER_API_KEY in env for web_search (web_search.py patched SerpAPI->Serper).
-    - bfcl_eval source on PYTHONPATH (run_offline_eval.sh).
-
-Scope: non_live + live + multi_turn + web_search. ``memory`` is intentionally
-excluded (memory_vector needs a vector/embedding backend we don't run).
-"""
+"""BFCL v4 Avg@4 via bfcl-eval==2025.12.17 and a running SGLang server."""
 from __future__ import annotations
 
 import csv
+import json
 import logging
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
+from statistics import mean
 from typing import Any
+from urllib.parse import urlsplit
+
+from eval_offline.server import _query_model_name
 
 logger = logging.getLogger("eval_offline.suites.bfcl_full")
 
-# OSS/local FC handle (QwenFCHandler -> OSSHandler): hits LOCAL_SERVER_ENDPOINT/PORT
-# (/v1/completions) with model="Qwen/Qwen3-4B-Instruct-2507". NOT the API handle
-# qwen3-4b-FC (QwenAPIHandler routes to DashScope cloud, ignores our endpoint).
-_DEFAULT_MODEL_HANDLE = "Qwen/Qwen3-4B-Instruct-2507-FC"
-# BFCL category group keywords (see constants/category_mapping.py TEST_COLLECTION_MAPPING).
-_DEFAULT_CATEGORIES = ["non_live", "live", "multi_turn", "web_search"]
+MULTI_TURN_SPLITS = ("base", "miss_func", "miss_param", "long_context")
+_HANDLES = {
+    "4b": "Qwen/Qwen3-4B-Instruct-2507-FC",
+    "8b": "Qwen/Qwen3-8B-FC",
+    "30b": "Qwen/Qwen3-30B-A3B-Instruct-2507-FC",
+}
+_DEFAULT_CATEGORIES = ["non_live", "live", "multi_turn"]
 
 
-def _model_handle(cfg: dict) -> str:
-    """BFCL model handle to generate and score under.
-
-    Set ``BFCL_MODEL_HANDLE`` to evaluate a checkpoint whose size differs from
-    the one pinned in the YAML (e.g. the 8B / 30B runs) — the environment
-    variable wins over the config value, which in turn wins over the default.
-    """
-    return (
-        os.environ.get("BFCL_MODEL_HANDLE", "").strip()
-        or cfg.get("model_handle")
-        or _DEFAULT_MODEL_HANDLE
-    )
+def _model_handle(cfg: dict, model: str) -> str:
+    handle = os.getenv("BFCL_MODEL_HANDLE") or cfg.get("model_handle")
+    if handle and handle != "auto":
+        return handle
+    # Exported checkpoint directories may only contain a step number.
+    config = Path(model) / "config.json"
+    if config.is_file():
+        info = json.loads(config.read_text())
+        sizes = {("qwen3", 2560): "4b", ("qwen3", 4096): "8b", ("qwen3_moe", 2048): "30b"}
+        size = sizes[info["model_type"], info["hidden_size"]]
+        return _HANDLES[size]
+    match = re.search(r"qwen3[-_](4b|8b|30b)", model.lower())
+    if not match:
+        raise ValueError("Set BFCL_MODEL_HANDLE for an unnamed checkpoint")
+    return _HANDLES[match[1]]
 
 
 def _setup_bfcl_project_root(out_dir: Path) -> Path:
@@ -59,7 +49,6 @@ def _setup_bfcl_project_root(out_dir: Path) -> Path:
     cwd=project_root and computes more paths relative to it."""
     project_root = (out_dir / "bfcl_workdir").resolve()
     project_root.mkdir(parents=True, exist_ok=True)
-    os.environ["BFCL_PROJECT_ROOT"] = str(project_root)
     return project_root
 
 
@@ -136,11 +125,11 @@ def _run(cmd: list[str], proj: Path, log_path: Path, env: dict) -> int:
     return proc.returncode
 
 
-def run(client, cfg: dict, out_dir: Path) -> dict[str, Any]:
+def _run_once(base_url: str, model: str, cfg: dict, out_dir: Path) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     proj = _setup_bfcl_project_root(out_dir)
 
-    model_handle = _model_handle(cfg)
+    model_handle = _model_handle(cfg, model)
     categories = cfg.get("categories") or _DEFAULT_CATEGORIES
     if isinstance(categories, str):
         categories = [c.strip() for c in categories.split(",") if c.strip()]
@@ -150,24 +139,25 @@ def run(client, cfg: dict, out_dir: Path) -> dict[str, Any]:
 
     # Point BFCL's OpenAI-compatible handler at our SGLang. OPENAI_BASE_URL is
     # read by OpenAICompletionsHandler; LOCAL_SERVER_* covers the OSS path too.
+    url = urlsplit(base_url)
     env = os.environ.copy()
-    sglang_v1 = f"{client.base_url}/v1"
-    env["OPENAI_BASE_URL"] = sglang_v1
+    env["BFCL_PROJECT_ROOT"] = str(proj)
+    env["OPENAI_BASE_URL"] = f"{base_url}/v1"
     env["OPENAI_API_KEY"] = env.get("OPENAI_API_KEY") or "sglang-local"
-    host = client.base_url.split("://", 1)[-1].rsplit(":", 1)[0]
-    port = client.base_url.rsplit(":", 1)[-1]
-    env["LOCAL_SERVER_ENDPOINT"] = host
-    env["LOCAL_SERVER_PORT"] = port
+    env["LOCAL_SERVER_ENDPOINT"] = url.hostname
+    env["LOCAL_SERVER_PORT"] = str(url.port or 80)
 
     if "web_search" in categories and not env.get("SERPER_API_KEY"):
         logger.warning("[bfcl_full] SERPER_API_KEY not set — web_search will error")
 
     logger.info("[bfcl_full] model=%s base_url=%s categories=%s",
-                model_handle, sglang_v1, cat_arg)
+                model_handle, base_url, cat_arg)
 
     # 1) Native generation (multi-turn + agentic harness) against our SGLang.
+    python = os.getenv("BFCL_PYTHON")
+    cli = [python, "-I"] if python else [sys.executable]
     gen_cmd = [
-        sys.executable, "-m", "bfcl_eval", "generate",
+        *cli, "-m", "bfcl_eval", "generate",
         "--model", model_handle,
         "--test-category", cat_arg,
         "--num-threads", str(num_threads),
@@ -175,6 +165,8 @@ def run(client, cfg: dict, out_dir: Path) -> dict[str, Any]:
         "--skip-server-setup",
         "--allow-overwrite",
     ]
+    if Path(model).is_dir():
+        gen_cmd += ["--local-model-path", str(Path(model).absolute())]
     rc = _run(gen_cmd, proj, out_dir / "bfcl_generate.log", env)
     if rc != 0:
         raise RuntimeError(
@@ -183,7 +175,7 @@ def run(client, cfg: dict, out_dir: Path) -> dict[str, Any]:
 
     # 2) Score.
     eval_cmd = [
-        sys.executable, "-m", "bfcl_eval", "evaluate",
+        *cli, "-m", "bfcl_eval", "evaluate",
         "--model", model_handle,
         "--test-category", cat_arg,
     ]
@@ -194,6 +186,39 @@ def run(client, cfg: dict, out_dir: Path) -> dict[str, Any]:
         )
 
     metrics = _parse_scores(proj)
+    if "multi_turn" in categories:
+        # Compute Multi-Turn independently of the other groups, before rounding.
+        folder = proj / "score" / model_handle.replace("/", "_") / "multi_turn"
+        for split in MULTI_TURN_SPLITS:
+            with (folder / f"BFCL_v4_multi_turn_{split}_score.json").open() as f:
+                counts = json.loads(next(f))
+            metrics[f"bfcl_multi_turn_{split}_acc"] = counts["correct_count"] / counts["total_count"]
+        metrics["bfcl_multi_turn_acc"] = mean(
+            metrics[f"bfcl_multi_turn_{split}_acc"] for split in MULTI_TURN_SPLITS
+        )
     metrics["bfcl_model_handle"] = model_handle
     metrics["bfcl_categories"] = cat_arg
     return metrics
+
+
+def run_bfcl(base_url: str, model: str, cfg: dict, out_dir: Path) -> dict[str, Any]:
+    base_url = base_url.rstrip("/").removesuffix("/v1")
+    if model.rstrip("/") in (base_url, f"{base_url}/v1"):
+        model = _query_model_name(base_url)
+
+    runs = [
+        _run_once(base_url, model, cfg, out_dir / f"run-{i}")
+        for i in range(1, cfg.get("num_runs", 4) + 1)
+    ]
+    metrics = dict(runs[0], bfcl_num_runs=len(runs))
+    for key in metrics:
+        if key.endswith("_acc"):
+            metrics[key] = mean(run[key] for run in runs)
+    if "bfcl_multi_turn_acc" in metrics:
+        metrics["bfcl_multi_turn_mean"] = metrics["bfcl_multi_turn_acc"]
+    (out_dir / "summary.json").write_text(json.dumps({"metrics": metrics, "runs": runs}, indent=2))
+    return metrics
+
+
+def run(client, cfg: dict, out_dir: Path) -> dict[str, Any]:
+    return run_bfcl(client.base_url, client.model, cfg, out_dir)
